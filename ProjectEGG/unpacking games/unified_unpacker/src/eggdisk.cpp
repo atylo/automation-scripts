@@ -49,9 +49,22 @@ void Remove(const std::vector<fs::path>& files) {
 // Track file: [u32 sector count][u32 offset per sector]; each sector: 12-byte head (C H R N ..., size in the
 // last 4 bytes) followed by its data.
 // ---------------------------------------------------------------------------------------------
+// Largest prefix of a Shift-JIS string that fits `max` bytes without splitting a two-byte character.
+std::string TruncateSjis(const std::string& s, size_t max) {
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t len = ((c >= 0x81 && c <= 0x9F) || (c >= 0xE0 && c <= 0xFC)) ? 2 : 1;
+        if (i + len > max || i + len > s.size()) break;
+        i += len;
+    }
+    return s.substr(0, i);
+}
+
 enum class Outcome { Failed, Kept, Verified };   // nothing written / image written, chunks kept / image written, chunks removed
 
-Outcome BuildFloppy(const Dir& dir, const std::string& disk, const fs::path& infPath, const fs::path& outDir) {
+Outcome BuildFloppy(const Dir& dir, const std::string& disk, const fs::path& infPath, const fs::path& outDir,
+                    const std::string* title) {
     Bytes inf;
     if (!util::ReadFile(infPath, inf) || inf.size() < 0x21C) {
         util::Warn(disk + ": INF file missing or too small");
@@ -66,7 +79,9 @@ Outcome BuildFloppy(const Dir& dir, const std::string& disk, const fs::path& inf
         return Outcome::Failed;
     }
     uint8_t roFlag   = (readonly == 1) ? 0x10 : static_cast<uint8_t>(readonly);
-    uint8_t diskType = numTracks > 84 ? 0x20 : 0x00;           // 2HD vs 2D
+    uint8_t diskType = numTracks > 84 ? 0x20 : 0x00;           // 2HD vs 2D (the script's rule)
+    uint32_t mediaField = util::LoadU32(&inf[0x210]);          // 0 / 1 / 2 on known disks = 2D / 2DD / 2HD
+    uint8_t inferredType = mediaField <= 2 ? static_cast<uint8_t>(mediaField * 0x10) : diskType;
 
     Bytes data;
     std::vector<uint32_t> trackSizes;
@@ -136,11 +151,45 @@ Outcome BuildFloppy(const Dir& dir, const std::string& disk, const fs::path& inf
     Bytes image = header;
     image.insert(image.end(), data.begin(), data.end());
 
-    fs::path out = util::UniquePath(outDir / d88::SuggestFileName(image, "fd_" + disk));
+    // The original D88 header name, media type and read-only flag are unknown. Try the plausible combinations
+    // against the MD5 stored in the INF.
+    auto apply = [&](bool useTitle, uint8_t ro, uint8_t type) {
+        std::fill(image.begin(), image.begin() + 0x11, 0);
+        if (useTitle && title) {
+            std::string name = TruncateSjis(*title, 16);
+            std::copy(name.begin(), name.end(), image.begin());
+        }
+        image[0x1A] = ro;
+        image[0x1B] = type;
+    };
+    auto md5Matches = [&]() {
+        auto d = crypto::Md5(image);
+        return std::equal(d.begin(), d.end(), md5);
+    };
+    std::vector<uint8_t> types, ros = {roFlag, static_cast<uint8_t>(roFlag == 0 ? 0x10 : 0x00)};
+    for (uint8_t t : {inferredType, diskType, uint8_t(0x20), uint8_t(0x00), uint8_t(0x10), uint8_t(0x30), uint8_t(0x40)})
+        if (std::find(types.begin(), types.end(), t) == types.end()) types.push_back(t);
+
+    bool verified = false;
+    for (int useTitle = 0; useTitle <= (title ? 1 : 0) && !verified; ++useTitle)
+        for (uint8_t ro : ros)
+            for (uint8_t type : types) {
+                apply(useTitle != 0, ro, type);
+                if (md5Matches()) {
+                    util::Info("  MD5 reproduced with: header name " + std::string(useTitle ? "= title" : "blank") +
+                               ", read-only 0x" + util::Hex(ro, 2) + ", media type 0x" + util::Hex(type, 2));
+                    verified = true;
+                    goto found;
+                }
+            }
+found:
+    if (!verified) apply(false, roFlag, diskType);                          // no match: the image stays as assembled (blank name)
+
+    fs::path out = util::UniquePath(outDir / (title ? d88::FileNameFromSjis(*title, "fd_" + disk)
+                                                    : fs::path("fd_" + disk + ".d88")));
     if (!util::WriteFile(out, image)) return Outcome::Failed;
 
-    if (crypto::Md5(image) == std::array<uint8_t, 16>{md5[0], md5[1], md5[2], md5[3], md5[4], md5[5], md5[6], md5[7],
-                                                       md5[8], md5[9], md5[10], md5[11], md5[12], md5[13], md5[14], md5[15]}) {
+    if (verified) {
         util::Info("  MD5 check passed for " + util::PathToUtf8(out.filename()) + ", removing the chunks");
         used.push_back(infPath);
         Remove(used);
@@ -242,7 +291,36 @@ void MoveChunks(const fs::path& dirPath, const std::string& id, bool hardDisk) {
 
 }  // namespace
 
-size_t AssembleDisks(const fs::path& dirPath) {
+Titles ParseFloppyTitles(const Bytes& text) {
+    std::map<std::string, std::string> kv;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = pos;
+        while (end < text.size() && text[end] != '\n') ++end;
+        std::string line(reinterpret_cast<const char*>(&text[pos]), end - pos);
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\0')) line.pop_back();
+        size_t eq = line.find('=');
+        if (eq != std::string::npos) kv[line.substr(0, eq)] = line.substr(eq + 1);
+        pos = end + 1;
+    }
+    Titles titles;
+    for (int d = 0; d < 16; ++d) {
+        for (int j = 0; j < 256; ++j) {
+            std::string base = "FD" + std::to_string(d) + "Assign" + std::to_string(j);
+            auto idx = kv.find(base + "Index");
+            if (idx == kv.end()) break;
+            auto title = kv.find(base + "Title");
+            if (title == kv.end() || title->second.empty()) continue;
+            auto id = kv.find("FDImage" + idx->second + "ID");
+            std::string diskId = id != kv.end() ? id->second : "EGGFDIMG" + idx->second;
+            for (char& c : diskId) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            titles.emplace(diskId, title->second);              // the first assignment wins
+        }
+    }
+    return titles;
+}
+
+size_t AssembleDisks(const fs::path& dirPath, const Titles& titles) {
     Dir dir(dirPath);
     size_t written = 0;
 
@@ -269,7 +347,8 @@ size_t AssembleDisks(const fs::path& dirPath) {
 
     for (const auto& [id, inf] : floppies) {
         util::Info("Assembling floppy " + id);
-        Outcome o = BuildFloppy(dir, id, inf, dirPath);
+        auto t = titles.find(id);
+        Outcome o = BuildFloppy(dir, id, inf, dirPath, t != titles.end() ? &t->second : nullptr);
         if (o != Outcome::Failed) ++written;
         if (o != Outcome::Verified) MoveChunks(dirPath, id, false);
     }

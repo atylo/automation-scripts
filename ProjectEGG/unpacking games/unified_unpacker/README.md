@@ -46,6 +46,11 @@ Extracted files are written to a directory next to the input file. By default, t
 
 ## Changelog
 
+### 0.2.3.2
+EGGDATA floppy disks are named after their titles from the extracted CONFIG (A DISK.d88 instead of fd_EGGFDIMG0.d88)
+The D88 header name (blank or the title), media type and read-only flag are tried in combinations until the MD5 from the INF
+matches (on the verified disks seen so far the header name is blank); if nothing matches, the image is left as it was assembled
+
 ### 0.2.3.1
 
 - **CNPF:** Detect the manifest layout (filenames only or `name,attribute` pairs) and entry-header size (6 or 9 bytes) from the archive data. The version label is treated only as a hint because archives labelled `VR02` exist with and without attributes.

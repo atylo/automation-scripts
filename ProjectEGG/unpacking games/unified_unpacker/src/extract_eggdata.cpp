@@ -217,6 +217,7 @@ bool ExtractEggData(const Context& ctx) {
         }
     }
     util::WriteFile(ctx.outDir / "CONFIG.txt", cfg);
+    eggdisk::Titles titles = eggdisk::ParseFloppyTitles(cfg);          // disk titles for naming the floppy images
     util::Debug("AES data key: " + util::HexBytes(ByteSpan(dataKey, 16)));
 
     if (regions.size() == 1) {
@@ -231,7 +232,7 @@ bool ExtractEggData(const Context& ctx) {
         if (util::g_debug) util::WriteFile(ctx.outDir / ("DATA_" + std::to_string(idx) + ".bin"), dec);
         fs::path dir = ctx.outDir / ("DATA_" + std::to_string(idx));
         size_t n = ExtractRecords(dec, dir);
-        eggdisk::AssembleDisks(dir);                        // floppy / hard disk chunks -> disk images
+        eggdisk::AssembleDisks(dir, titles);                        // floppy / hard disk chunks -> disk images
         util::Info("DATA[" + std::to_string(idx) + "]: extracted " + std::to_string(n) + " files to " + util::PathToUtf8(dir));
         any = any || n > 0;
     }

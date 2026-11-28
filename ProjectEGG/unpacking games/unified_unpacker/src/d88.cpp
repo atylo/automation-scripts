@@ -56,6 +56,12 @@ fs::path SuggestFileName(ByteSpan disk, const std::string& fallback) {
     return fs::path(name + L".d88");
 }
 
+fs::path FileNameFromSjis(const std::string& sjis, const std::string& fallback) {
+    std::wstring name = Sanitize(Trim(platform::SjisToWide(reinterpret_cast<const unsigned char*>(sjis.data()), sjis.size())));
+    if (name.empty()) name = platform::PathFromUtf8(fallback).wstring();
+    return fs::path(name + L".d88");
+}
+
 bool LooksLikeBundle(ByteSpan data) {
     if (data.size() < kHeaderSize) return false;
     uint32_t diskSize = util::LoadU32(&data[0x1C]);

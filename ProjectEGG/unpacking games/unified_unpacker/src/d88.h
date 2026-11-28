@@ -19,6 +19,9 @@ size_t SplitBundle(ByteSpan data, const fs::path& outDir);
 // and "._- " are kept). `fallback` (without extension) is used when the header has no usable name.
 fs::path SuggestFileName(ByteSpan disk, const std::string& fallback);
 
+// Same, from a raw Shift-JIS name (e.g. a disk title from a CONFIG file).
+fs::path FileNameFromSjis(const std::string& sjisName, const std::string& fallback);
+
 // Validation of a single, exactly-sized disk image.
 struct Info {
     bool        valid = false;
